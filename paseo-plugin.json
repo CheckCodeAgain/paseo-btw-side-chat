@@ -1,0 +1,23 @@
+{
+  "id": "btw-side-chat",
+  "name": "BTW side chat",
+  "description": "Ask side questions with /btw in a panel next to the chat: follow up, keep several side chats, and never interrupt the agent or touch its history.",
+  "icon": "assets/icon.png",
+  "media": [
+    "assets/desktop-en.png",
+    "assets/phone-en.png"
+  ],
+  "requirements": {
+    "paseo": ">=0.23.0"
+  },
+  "translations": {
+    "zh-CN": {
+      "name": "BTW 旁问",
+      "description": "用 /btw 在聊天旁边的面板里提问：可以连续追问、同时保留多个旁问会话，不打断 agent，也不写入会话历史。",
+      "media": [
+        "assets/desktop-zh-CN.png",
+        "assets/phone-zh-CN.png"
+      ]
+    }
+  }
+}
