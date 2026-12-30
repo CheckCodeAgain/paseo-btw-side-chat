@@ -134,7 +134,8 @@ export function AskBox({
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={t("attach.title")}
-          disabled={!editable}
+          // 提交期间草稿会换位置，此时打开的选择器选完后找不到它。
+          disabled={!editable || busy}
           hitSlop={8}
           onPress={() => {
             if (Platform.OS === "web") pickWebFiles((files) => void attach(files));

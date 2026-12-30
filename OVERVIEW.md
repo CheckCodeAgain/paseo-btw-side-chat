@@ -2,19 +2,20 @@ Ask side questions in a panel next to the chat. The side chat knows what the mai
 
 ## Use
 
-- `/btw <question>` continues the current side chat, or starts the first one. `/btw` alone opens the panel.
-- `/btw-new <question>` starts another side chat. The + button in the panel does the same.
+- `/btw <question>` starts a new side chat. Follow up in the panel.
+- `/btw` alone opens the panel at your current side chat.
+- The + button in the panel starts another side chat too.
 - The Side chat button above the message box and the Command Center open the panel too.
 
 Each chat can have several side chats, shown as tabs. They survive restarts until you close them. The panel follows the chat you are looking at. On phones it covers the screen.
 
 ### Models
 
-The button under the question box shows the model and changes it, along with its thinking level. A new side chat follows the main chat unless you pick something else. Picking another model from the same provider keeps the conversation; picking one from another provider starts a new side chat.
+The button under the question box shows the model and changes it, along with its thinking level. New side chats follow the main chat unless you pick something else in a new one; the pick then applies to later ones too, until you restart the app. Picking another model from the same provider keeps the conversation; picking one from another provider starts a new side chat.
 
 ### Images and files
 
-Attach files with the paperclip, or paste them on desktop and in the browser. On phones the paperclip opens the system photo and file picker. A question can carry up to 8 files, 10 MB in total. Unsent text and attachments stay with the side chat they were added to. Whether a file type can be read depends on the model.
+Attach files with the paperclip, or paste them on desktop and in the browser. On phones the paperclip opens the system photo and file picker. A question can carry up to 8 files, 10 MB in total. Unsent text and attachments stay with their side chat when you switch tabs. If you pick a model from another provider, they move to the new side chat it starts. Whether a file type can be read depends on the model.
 
 ## How it works
 

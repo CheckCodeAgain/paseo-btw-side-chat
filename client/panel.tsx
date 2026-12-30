@@ -32,6 +32,7 @@ import {
   submitQuestion,
   switchModel,
   type Thread,
+  useCreating,
   useModelChoice,
   useSelection,
   useThreads,
@@ -104,14 +105,16 @@ function SideChat({ agentId, theme }: { agentId: string; theme: Theme }) {
 
   // 会话信息还没加载时，既不知道它用什么模型，也不能判断换模型该原地换还是新开。
   const known = current === NEW_THREAD || thread !== undefined;
-  const locked = !known || sending || switchingModel || Boolean(selection.pending);
+  const creating = useCreating(agentId);
+  const locked =
+    !known || sending || switchingModel || creating || Boolean(selection.pending);
 
   const onChooseModel = async (next: ModelChoice | undefined) => {
     if (locked) return;
     // 同一 provider 内原地切换并保留对话；其他 provider 读不到这段对话，只能新开会话。
     if (thread && next?.provider === thread.provider) {
       setSwitchingModel(true);
-      // 明确选中它，这期间的 /btw 才会等切换完成再发给它。
+      // 没有明确选中时面板显示最近问过的旁问；先选中它，免得别处提问后跳到另一个。
       select(agentId, { thread: thread.id });
       try {
         const notice = await switchModel(paseo, thread.id, next);
@@ -158,6 +161,7 @@ function SideChat({ agentId, theme }: { agentId: string; theme: Theme }) {
         current={current}
         threads={threads ?? []}
         theme={theme}
+        canAdd={!creating}
         onSelect={(thread) => select(agentId, { thread })}
         onClose={onClose}
       />
@@ -185,7 +189,7 @@ function SideChat({ agentId, theme }: { agentId: string; theme: Theme }) {
       <View style={[styles.composer, android ? { bottom: keyboardInset } : null]}>
         <AskBox
           theme={theme}
-          draftKey={draftKey(agentId, current ?? "")}
+          draftKey={selection.draft ?? draftKey(agentId, current ?? "")}
           editable={current !== null}
           running={thread?.running ?? false}
           busy={locked}
@@ -233,12 +237,14 @@ function ThreadTabs({
   current,
   threads,
   theme,
+  canAdd,
   onSelect,
   onClose,
 }: {
   current: string | null;
   threads: Thread[];
   theme: Theme;
+  canAdd: boolean;
   onSelect(thread: string): void;
   onClose(id: string): void;
 }) {
@@ -310,9 +316,10 @@ function ThreadTabs({
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={t("new")}
+        disabled={!canAdd}
         hitSlop={8}
-        onPress={() => onSelect("new")}
-        style={styles.add}
+        onPress={() => onSelect(NEW_THREAD)}
+        style={[styles.add, canAdd ? null : { opacity: 0.4 }]}
       >
         <Icon name="Plus" size={18} color={theme.colors.foreground} />
       </Pressable>

@@ -2,7 +2,7 @@ import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { messages } from "./client/messages";
 import { SideChatPanel } from "./client/panel";
 import { openSideChat, PANEL_ICON, PANEL_ID, SideChatPill } from "./client/pill";
-import { currentThread, select, submitQuestion } from "./client/threads";
+import { submitQuestion } from "./client/threads";
 import { askBtw, NEW_THREAD } from "./shared/btw";
 
 export default function contribute(client: PluginClientContext) {
@@ -26,28 +26,13 @@ export default function contribute(client: PluginClientContext) {
     onSelect: ({ workspaceLayout }) => openSideChat(workspaceLayout),
   });
 
+  // 带问题时总是新开旁问，追问在面板里进行；不带问题只打开面板，回到当前旁问。
   client.addSlashCommand({
     name: "btw",
     description: messages.message("command.ask"),
     argumentHint: messages.message("command.askHint"),
     context: "agent",
     async onSubmit({ args, agent, rpc, workspaceLayout }) {
-      openSideChat(workspaceLayout);
-      if (!args) return;
-      await submitQuestion((input) => rpc(askBtw, input), {
-        agentId: agent.id,
-        thread: currentThread(agent.id),
-        question: args,
-      });
-    },
-  });
-  client.addSlashCommand({
-    name: "btw-new",
-    description: messages.message("command.new"),
-    argumentHint: messages.message("command.newHint"),
-    context: "agent",
-    async onSubmit({ args, agent, rpc, workspaceLayout }) {
-      select(agent.id, { thread: NEW_THREAD });
       openSideChat(workspaceLayout);
       if (!args) return;
       await submitQuestion((input) => rpc(askBtw, input), {

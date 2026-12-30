@@ -7,9 +7,9 @@ const file = { name: "a.txt", mimeType: "text/plain", data: "aGk=" };
 describe("askBtw 输入", () => {
   it.each([
     ["/btw 为什么", "为什么"],
-    ["/btw /btw-new  why", "why"],
+    ["/btw /btw  why", "why"],
     ["  直接提问 ", "直接提问"],
-    ["/btwx 不是前缀", "/btwx 不是前缀"],
+    ["/btw-x 不是前缀", "/btw-x 不是前缀"],
     ["/tmp 是什么", "/tmp 是什么"],
   ])("去掉误带的命令前缀：%s", (question, expected) => {
     expect(askBtw.input.parse({ ...base, question }).question).toBe(expected);

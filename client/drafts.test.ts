@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import type { PickedFile } from "./attachments";
-import { attachToDraft, getDraft, moveDraft, restoreDraft, takeDraft, updateDraft } from "./drafts";
+import { attachToDraft, getDraft, mergeDraft, moveDraft, restoreDraft, takeDraft, updateDraft } from "./drafts";
 
 let count = 0;
 let key = "";
@@ -70,6 +70,20 @@ describe("草稿", () => {
     await attached;
     expect(names(target)).toEqual(["a"]);
     expect(getDraft(key)).toMatchObject({ text: "后来输入的", attachments: [], reading: false });
+  });
+
+  it("合并时等正在读取的文件加入，不丢失", async () => {
+    const target = `${key}-target`;
+    const { file, finish } = slowFile("a");
+    updateDraft(key, { text: "一" });
+    const attached = attachToDraft(key, [file]);
+    updateDraft(target, { text: "二" });
+    const merged = mergeDraft(key, target);
+    finish();
+    await Promise.all([attached, merged]);
+    expect(names(target)).toEqual(["a"]);
+    expect(getDraft(target).text).toBe("一\n二");
+    expect(getDraft(key).text).toBe("");
   });
 
   it("目标已有未发送的内容时不移动也不合并", () => {

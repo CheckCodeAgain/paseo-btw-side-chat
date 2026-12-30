@@ -4,7 +4,6 @@ import type { RpcInput } from "@getpaseo/plugin";
 import {
   type Attachment,
   type askBtw,
-  LATEST_THREAD,
   type ModelChoice,
   NEW_THREAD,
   PINNED_KEY,
@@ -18,7 +17,7 @@ import {
   uploadDirFor,
 } from "./attachments";
 import { type AgentHandle, contextSince, fullContext } from "./context";
-import { isStillReadOnly, ownUploadDir, readOnlyConfig, SOURCE_KEY, UPLOADS_KEY } from "./restrictions";
+import { ownUploadDir, readOnlyCheck, readOnlyConfig, SOURCE_KEY, UPLOADS_KEY } from "./restrictions";
 
 type Paseo = PluginServerContext["paseo"];
 
@@ -35,8 +34,8 @@ const SYSTEM_PROMPT = [
 type AgentSnapshot = NonNullable<Awaited<ReturnType<AgentHandle["refresh"]>>>["agent"];
 
 /**
- * 每个主会话的提问依次处理：连续提问时，后一条要能看到前一条新开的会话，
- * 也避免并发读到同一位置而重复补发主会话内容。
+ * 每个主会话的提问依次处理：避免并发读到同一位置而重复补发主会话内容，
+ * 也让仍指向旧会话的后一条提问能看到前一条建好的替代会话。
  */
 const queues = new Map<string, Promise<unknown>>();
 
@@ -71,20 +70,25 @@ export function ask(
     const source = paseo.agents.ref(agentId);
     const main = await refreshMain(source);
     const asked: Question = { text: asPlainText(question), attachments };
-    const threadId = thread === LATEST_THREAD ? await latestThread(paseo, agentId) : thread;
-    if (!threadId || threadId === NEW_THREAD) {
+    if (thread === NEW_THREAD) {
       return { threadId: await startThread(context, source, asked, model) };
     }
 
-    const requested = await findThread(paseo, threadId, agentId);
+    const requested = await findThread(paseo, thread, agentId);
     if (!requested) throw new Error("Side chat not found");
     // 用户可能回到旧会话重新选定了模型，所以先看它本身能否续用，再看替代它的会话。
-    const provider = isPinned(requested) ? requested.provider : main.provider;
-    for (const id of [threadId, replacements.get(threadId)]) {
-      const thread = id && (await findThread(paseo, id, agentId));
-      if (!thread || thread.provider !== provider || !(await isReusable(paseo, thread, main))) continue;
-      await continueThread(context, paseo.agents.ref(id), source, asked);
-      return { threadId: id };
+    const replacedBy = replacements.get(thread);
+    const substitute = replacedBy && (await findThread(paseo, replacedBy, agentId));
+    for (const found of [requested, substitute]) {
+      if (!found) continue;
+      const isReadOnly = await readOnlyCheck(paseo, found.provider, found.cwd);
+      const fits = (agent: AgentSnapshot, latestMain: AgentSnapshot) =>
+        isReusable(agent, latestMain) &&
+        isReadOnly(agent) &&
+        (agent.id === requested.id || replaces(agent, requested, latestMain));
+      if (!fits(found, main)) continue;
+      await continueThread(context, paseo.agents.ref(found.id), source, asked, fits);
+      return { threadId: found.id };
     }
     const replacement = await startThread(
       context,
@@ -92,7 +96,7 @@ export function ask(
       asked,
       isPinned(requested) ? currentModel(requested) : undefined,
     );
-    replacements.set(threadId, replacement);
+    replacements.set(thread, replacement);
     return { threadId: replacement };
   });
 }
@@ -110,30 +114,37 @@ function isPinned({ metadata }: AgentSnapshot): boolean {
   return metadata?.[PINNED_KEY] === true;
 }
 
+/** 替代会话是否仍符合用户对原会话的选择：选定过模型的用同样的模型，否则跟随主会话。 */
+function replaces(substitute: AgentSnapshot, original: AgentSnapshot, main: AgentSnapshot): boolean {
+  if (!isPinned(original)) return substitute.provider === main.provider;
+  const wanted = currentModel(original);
+  const actual = currentModel(substitute);
+  return (
+    actual.provider === wanted.provider &&
+    (wanted.model === null || actual.model === wanted.model) &&
+    (!wanted.thinkingOptionId || actual.thinkingOptionId === wanted.thinkingOptionId)
+  );
+}
+
 /**
- * 会话可能已在其他客户端关闭，或在别处换了 provider 而失去只读限制；
+ * 会话可能已在其他客户端关闭，或在别处换了 provider；
  * 跟随主会话的旁问，在主会话换了 provider 后也不应再把新内容发给原来的提供方。
  */
-async function isReusable(
-  paseo: Paseo,
-  thread: AgentSnapshot,
-  main: AgentSnapshot,
-): Promise<boolean> {
+function isReusable(thread: AgentSnapshot, main: AgentSnapshot): boolean {
   // v0.1.0 创建的会话没有记录 provider。
   const created = thread.metadata?.[PROVIDER_KEY] ?? thread.provider;
   return (
     !thread.archivedAt &&
     thread.provider === created &&
-    (isPinned(thread) || thread.provider === main.provider) &&
-    (await isStillReadOnly(paseo, thread))
+    (isPinned(thread) || thread.provider === main.provider)
   );
 }
 
 async function refreshMain(source: AgentHandle, provider?: string): Promise<AgentSnapshot> {
   const main = (await source.refresh())?.agent;
-  if (!main || main.archivedAt) throw new NotSentError("This chat is no longer available");
+  if (!main || main.archivedAt) throw new Error("This chat is no longer available");
   if (provider && main.provider !== provider) {
-    throw new NotSentError("The main chat switched provider. Ask again");
+    throw new Error("The main chat switched provider. Ask again");
   }
   return main;
 }
@@ -159,12 +170,6 @@ async function listThreads(paseo: Paseo, sourceId: string): Promise<AgentSnapsho
     cursor = page.pageInfo.hasMore ? page.pageInfo.nextCursor : null;
   } while (cursor);
   return threads;
-}
-
-async function latestThread(paseo: Paseo, sourceId: string): Promise<string | undefined> {
-  const askedAt = (agent: AgentSnapshot) => agent.lastUserMessageAt ?? agent.createdAt;
-  const threads = await listThreads(paseo, sourceId);
-  return threads.sort((a, b) => askedAt(b).localeCompare(askedAt(a)))[0]?.id;
 }
 
 function currentModel(agent: AgentSnapshot): Choice {
@@ -196,6 +201,7 @@ async function startThread(
     readOnlyConfig(paseo, { provider, model, cwd, uploadDir }),
   ]);
   const files = await preparePromptFiles(question.attachments, uploadDir);
+  let outcomeUnknown = false;
   const create = async () => {
     // 读取历史或重试期间主会话可能归档或换了 provider；跟随它的旁问不能把新内容发给原来的提供方。
     await refreshMain(source, choice ? undefined : mainProvider);
@@ -214,16 +220,22 @@ async function startThread(
       prompt: question.text,
       images: files.images,
       attachments: [...context.attachments, ...files.attachments],
+      onEvent: (event) => {
+        outcomeUnknown = event.outcomeUnknown === true;
+      },
     });
   };
   const thread = await create()
     .catch((error: unknown) => {
       // Antigravity 启动时偶尔不返回模型列表。守护进程在登记会话之前就失败了，问题没有发出，可以重试一次。
       const missingModels = String(error).includes("does not expose model configuration");
-      if (base !== "antigravity" || !missingModels) throw error;
+      if (base !== "antigravity" || !missingModels || outcomeUnknown) throw error;
       return create();
     })
-    .catch((error: unknown) => discardUnsent(files, error));
+    .catch((error: unknown) => {
+      if (outcomeUnknown) throw error;
+      return discardUnsent(files, error);
+    });
   // 创建期间主会话可能已归档，那时归档联动还看不到这个旁问。
   // 问题已经提交，核对本身失败时不能报错，否则用户会重复提问。
   const main = await source.refresh().catch(() => undefined);
@@ -235,10 +247,11 @@ async function startThread(
 }
 
 async function continueThread(
-  { paseo, dataDir }: Context,
+  { dataDir }: Context,
   thread: AgentHandle,
   source: AgentHandle,
   question: Question,
+  fits: (thread: AgentSnapshot, main: AgentSnapshot) => boolean,
 ): Promise<void> {
   await thread.refresh();
   const context = await contextSince(source, thread.metadata);
@@ -247,10 +260,10 @@ async function continueThread(
     ownUploadDir(thread.metadata, dataDir),
   );
   try {
-    // 读取历史期间两边都可能变化；向已归档的 agent 发消息会把它重新激活。
+    // 读取历史期间两边都可能变化；向已归档的 agent 发消息会把它重新激活。取得最新状态后立即核对并发送。
     const [main, current] = await Promise.all([refreshMain(source), thread.refresh()]);
-    if (!current || !(await isReusable(paseo, current.agent, main))) {
-      throw new NotSentError("This side chat just changed. Ask again");
+    if (!current || !fits(current.agent, main)) {
+      throw new Error("This side chat just changed. Ask again");
     }
     await thread.send(question.text, {
       images: files.images,
@@ -266,16 +279,15 @@ async function continueThread(
   });
 }
 
-/** 发送之前就决定不发。 */
-class NotSentError extends Error {}
-
 /**
- * 确定没有发出时删除为问题保存的文件。连接中断或超时不能说明守护进程没有收到，
+ * 问题没有发出时删除为它保存的文件。连接中断或超时不能说明守护进程没有收到，
  * 此时保留文件，等关闭旁问或归档主会话时再删。
  */
 async function discardUnsent(files: PromptFiles, error: unknown): Promise<never> {
-  const refused = error instanceof Error && error.name === "DaemonRpcError";
-  if (refused || error instanceof NotSentError) await discardFiles(files);
+  const unknown =
+    error instanceof Error &&
+    (error.name === "DaemonConnectionError" || error.message.startsWith("Daemon client"));
+  if (!unknown) await discardFiles(files);
   throw error;
 }
 

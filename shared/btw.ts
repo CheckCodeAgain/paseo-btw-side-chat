@@ -12,8 +12,6 @@ export const PINNED_KEY = "btw.pinned";
 
 /** 新开一个旁问会话。 */
 export const NEW_THREAD = "new";
-/** 继续最近问过的旁问会话，没有则新开。 */
-export const LATEST_THREAD = "latest";
 
 /** 已逐个验证能限制为只读的 provider，也包括用户基于它们派生的实例。 */
 export const SUPPORTED_PROVIDERS = ["claude", "codex", "antigravity"] as const;
@@ -47,12 +45,12 @@ export const askBtw = defineRpc({
   permissions: ["workspace.write"],
   input: z.object({
     agentId: z.string().min(1),
-    /** 旁问会话 ID、NEW_THREAD 或 LATEST_THREAD。 */
+    /** 旁问会话 ID 或 NEW_THREAD。 */
     thread: z.string().min(1),
     /** 去掉误带的命令前缀，否则部分 provider 会把整句当成自己的斜杠命令。 */
     question: z
       .string()
-      .transform((text) => text.replace(/^(\s*\/btw(-new)?(?=\s|$))+/, "").trim())
+      .transform((text) => text.replace(/^(\s*\/btw(?=\s|$))+/, "").trim())
       .pipe(z.string().min(1)),
     /** 新开会话时使用的模型，省略则跟随主会话。已有会话的模型由客户端直接切换。 */
     model: modelChoiceSchema.optional(),

@@ -5,10 +5,8 @@ export const messages = defineTranslations({
     en: {
       title: "Side chat",
       command: {
-        ask: "Ask in the side chat without interrupting the agent",
+        ask: "Ask a side question without interrupting the agent",
         askHint: "[question]",
-        new: "Start a new side chat",
-        newHint: "[question]",
         open: "Open side chat",
       },
       pill: { answering: "Answering…" },
@@ -56,8 +54,6 @@ export const messages = defineTranslations({
       command: {
         ask: "在侧边旁问，不打断当前任务",
         askHint: "[问题]",
-        new: "新开一个旁问会话",
-        newHint: "[问题]",
         open: "打开旁问",
       },
       pill: { answering: "回答中…" },

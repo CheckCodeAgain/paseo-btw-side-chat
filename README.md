@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-A [Paseo](https://paseo.sh) plugin for side questions. Type `/btw <question>` in an agent's message box and a side chat opens next to the main chat. Follow up as often as you like, or start another one with `/btw-new`. Attach images and files, or ask a different model. The agent keeps working and nothing is added to its history.
+A [Paseo](https://paseo.sh) plugin for side questions. Type `/btw <question>` in an agent's message box and a side chat opens next to the main chat. Follow up there as often as you like. Each `/btw <question>` starts a new side chat. Attach images and files, or ask a different model. The agent keeps working and nothing is added to its history.
 
 ![A side chat in the panel next to the main chat](assets/desktop-en.png)
 

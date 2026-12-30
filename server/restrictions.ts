@@ -1,5 +1,4 @@
 import { isAbsolute, relative } from "node:path";
-import { isDeepStrictEqual } from "node:util";
 import type { AgentPermissionRequest } from "@getpaseo/plugin";
 import type { PluginAgentPermissionDecision, PluginServerContext } from "@getpaseo/plugin/server";
 import type { SUPPORTED_PROVIDERS } from "../shared/btw";
@@ -63,23 +62,40 @@ async function lookUp(paseo: Paseo, provider: string, cwd: string, needsModels =
   return { entry, base, readOnly: entry && isSupported(base) ? READ_ONLY[base] : undefined };
 }
 
+type Restricted = {
+  provider: string;
+  currentModeId?: string | null;
+  options?: Record<string, unknown> | null;
+};
+
 /**
- * 会话创建时的只读配置是否还在。在 Paseo 其他入口切换 provider 或模式会丢掉它，
+ * 返回一个检查：会话创建时的只读配置是否还在。在 Paseo 其他入口切换 provider 或模式会丢掉它，
  * 切回原来的 provider 也不会恢复，所以要核对配置本身。
+ * 查目录是异步的，检查本身是同步的，发送前可以对刚取得的状态立即核对。
  */
-export async function isStillReadOnly(
+export async function readOnlyCheck(
   paseo: Paseo,
-  agent: {
-    provider: string;
-    cwd: string;
-    currentModeId?: string | null;
-    options?: Record<string, unknown> | null;
-  },
-): Promise<boolean> {
-  const { readOnly } = await lookUp(paseo, agent.provider, agent.cwd);
-  if (!readOnly || (agent.currentModeId ?? readOnly.modeId) !== readOnly.modeId) return false;
-  return Object.entries(readOnly.options ?? {}).every(([key, value]) =>
-    isDeepStrictEqual(agent.options?.[key], value),
+  provider: string,
+  cwd: string,
+): Promise<(agent: Restricted) => boolean> {
+  const { readOnly } = await lookUp(paseo, provider, cwd);
+  return (agent) =>
+    readOnly !== undefined &&
+    agent.provider === provider &&
+    (agent.currentModeId ?? readOnly.modeId) === readOnly.modeId &&
+    includes(agent.options ?? {}, readOnly.options ?? {});
+}
+
+/** 实际选项里还合并了用户给 provider 设的默认值，所以只要求包含我们设置的每一项。 */
+function includes(actual: unknown, required: unknown): boolean {
+  if (Array.isArray(required)) {
+    return Array.isArray(actual) && required.every((item) => actual.includes(item));
+  }
+  if (typeof required !== "object" || required === null) return actual === required;
+  if (typeof actual !== "object" || actual === null) return false;
+  const values = actual as Record<string, unknown>;
+  return Object.entries(required).every(
+    ([key, value]) => key in values && includes(values[key], value),
   );
 }
 

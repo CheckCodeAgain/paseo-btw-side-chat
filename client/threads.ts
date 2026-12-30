@@ -2,13 +2,12 @@ import { type PluginClientContext, usePaseo } from "@getpaseo/plugin/client";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import {
   type Attachment,
-  LATEST_THREAD,
   type ModelChoice,
   NEW_THREAD,
   PINNED_KEY,
   SOURCE_LABEL,
 } from "../shared/btw";
-import { draftKey, moveDraft } from "./drafts";
+import { draftKey, mergeDraft } from "./drafts";
 
 type Paseo = PluginClientContext["paseo"];
 type Agent = Awaited<ReturnType<Paseo["agents"]["list"]>>["entries"][number]["agent"];
@@ -139,6 +138,8 @@ export type Selection = {
   thread?: string;
   /** 正在提交的问题。 */
   pending?: string;
+  /** 提交期间输入框使用的草稿。 */
+  draft?: string;
 };
 
 const NO_SELECTION: Selection = {};
@@ -176,7 +177,7 @@ function dropSelection(agentId: string, threadId: string): void {
   if (selectionOf(agentId).thread === threadId) select(agentId, NO_SELECTION);
 }
 
-function selectionOf(agentId: string | null): Selection {
+export function selectionOf(agentId: string | null): Selection {
   return (agentId && selections.get(agentId)) || NO_SELECTION;
 }
 
@@ -216,49 +217,55 @@ type Question = {
 };
 type Ask = (input: Question & { model?: ModelChoice }) => Promise<{ threadId: string }>;
 
-/** 每个主会话最近一次提交，完成后得到它所在的旁问会话。 */
-const submissions = new Map<string, Promise<string>>();
+let submissionCount = 0;
+/** 各主会话正在新建的旁问数量。 */
+const creating = new Map<string, number>();
+
+/**
+ * 是否正在新建旁问。这几秒内面板不能发送、换模型或再开新旁问：
+ * 失败时内容要放回新旁问，不能碰上另一份打算发给别家模型的草稿。
+ */
+export function useCreating(agentId: string): boolean {
+  return useSyncExternalStore(listen, () => isCreating(agentId));
+}
+
+export function isCreating(agentId: string): boolean {
+  return (creating.get(agentId) ?? 0) > 0;
+}
+
+function countCreating(agentId: string, change: 1 | -1): void {
+  creating.set(agentId, (creating.get(agentId) ?? 0) + change);
+  notify();
+}
 
 /** 提交问题并选中对应会话。提交期间用户切换了会话，则保留用户的选择。 */
 export async function submitQuestion(
   ask: Ask,
   { agentId, thread, question, attachments }: Question,
 ): Promise<void> {
-  const before = selectionOf(agentId);
-  let selected = thread === LATEST_THREAD ? before.thread : thread;
-  const submitted: Selection = { thread: selected, pending: question };
-  // 前一条还没发完时，“继续”指的就是它所在的会话；它失败则这一条也不发，不能落到更早的会话里。
-  const previous = thread === LATEST_THREAD && before.pending ? submissions.get(agentId) : undefined;
+  const isNew = thread === NEW_THREAD;
+  // 新会话建好之前输入的内容属于它。单独存放，才不会与新旁问里别的未发送内容混在一起。
+  const draft = draftKey(agentId, isNew ? `pending-${++submissionCount}` : thread);
+  const submitted: Selection = { thread, pending: question, draft };
   const model = modelChoices.get(agentId);
-  const submission = (async () => {
-    if (previous) selected = await previous;
-    const target = previous && selected ? selected : thread;
-    await modelSwitches.get(target);
-    return (await ask({ agentId, thread: target, question, attachments, model })).threadId;
-  })();
-  submissions.set(agentId, submission);
   select(agentId, submitted);
-  const settle = (threadId: string | undefined) => {
-    if (submissions.get(agentId) === submission) submissions.delete(agentId);
-    if (selectionOf(agentId) !== submitted) return;
-    // 提交期间又输入的内容跟到新建的会话里。
-    const { thread: from } = submitted;
-    if (from && threadId && from !== threadId) {
-      moveDraft(draftKey(agentId, from), draftKey(agentId, threadId));
-    }
-    select(agentId, { thread: threadId });
+  if (isNew) countCreating(agentId, 1);
+  const settle = (threadId: string) => {
+    if (selectionOf(agentId) === submitted) select(agentId, { thread: threadId });
   };
   try {
-    settle(await submission);
+    await modelSwitches.get(thread);
+    const { threadId } = await ask({ agentId, thread, question, attachments, model });
+    // 先开始合并再切换显示，之后不会再有内容写进这份草稿；合并完成后才解除 creating 限制。
+    const merged = threadId === thread ? undefined : mergeDraft(draft, draftKey(agentId, threadId));
+    settle(threadId);
+    await merged;
   } catch (error) {
-    settle(selected);
+    const merged = isNew ? mergeDraft(draft, draftKey(agentId, NEW_THREAD)) : undefined;
+    settle(thread);
+    await merged;
     throw error;
+  } finally {
+    if (isNew) countCreating(agentId, -1);
   }
-}
-
-/** `/btw` 续聊的目标；草稿正在提交时由 submitQuestion 接到它建好的会话。 */
-export function currentThread(agentId: string): string {
-  const { thread, pending } = selectionOf(agentId);
-  if (!thread || (thread === NEW_THREAD && pending)) return LATEST_THREAD;
-  return thread;
 }

@@ -2,7 +2,7 @@ import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { LATEST_THREAD, NEW_THREAD, PINNED_KEY, SOURCE_LABEL } from "../shared/btw";
+import { NEW_THREAD, PINNED_KEY, SOURCE_LABEL } from "../shared/btw";
 import { ask, onAgentArchived } from "./ask";
 import { ownUploadDir } from "./restrictions";
 
@@ -35,7 +35,7 @@ function fakePaseo() {
   const created: { config: Record<string, unknown> }[] = [];
   let clock = 0;
   const page = { reset: false, staleCursor: false, gap: false, error: null, hasNewer: false };
-  const state = { retirements: [] as unknown[], createErrors: [] as (string | Error)[], onHistory: () => {}, onCreate: () => {}, sendError: undefined as Error | undefined };
+  const state = { retirements: [] as unknown[], createErrors: [] as (string | Error)[], onHistory: () => {}, onCreate: () => {}, outcomeUnknown: false, sendError: undefined as Error | undefined };
   const time = () => new Date(Date.UTC(2026, 0, 1) + ++clock * 1000).toISOString();
 
   const add = (agent: Partial<FakeAgent> & { id: string }) => {
@@ -136,9 +136,11 @@ function fakePaseo() {
             prompt: string;
             images: unknown[];
             attachments: { text?: string }[];
+            onEvent(event: { outcomeUnknown?: boolean }): void;
           }) => {
             state.onCreate();
             const failure = state.createErrors.shift();
+            if (failure) options.onEvent({ outcomeUnknown: state.outcomeUnknown });
             if (failure) throw typeof failure === "string" ? new Error(failure) : failure;
             const id = `side-${++nextId}`;
             created.push(options);
@@ -163,31 +165,30 @@ beforeEach(async () => {
 });
 afterEach(() => rm(dataDir, { recursive: true, force: true }));
 
-/** 守护进程明确拒绝的请求。 */
-const refused = () => Object.assign(new Error("refused"), { name: "DaemonRpcError" });
+const refused = () => new Error("refused");
+const connectionLost = () => Object.assign(new Error("LOST"), { name: "DaemonConnectionError" });
 const change = (id: string, patch: Partial<FakeAgent>) =>
   Object.assign(fake.agents.get(id) ?? {}, patch);
 
+/** 本用例最近新开的旁问。 */
+const latestThread = () =>
+  [...fake.agents.values()].findLast(({ background }) => background)?.id ?? NEW_THREAD;
+
+/** 默认续用最近新开的旁问，还没有时新开。 */
 const askSide = (input: Partial<Parameters<typeof ask>[0]> = {}) =>
   ask(
-    { agentId: "main", thread: LATEST_THREAD, question: "问题", ...input },
+    { agentId: "main", thread: latestThread(), question: "问题", ...input },
     { paseo: fake.paseo, dataDir },
   ).then(({ threadId }) => threadId);
 const contextOf = (index: number) => fake.sent[index]?.attachments.map(({ text }) => text).join("\n");
 
 describe("会话选择", () => {
-  it("连发两条时，第二条续用第一条新开的会话", async () => {
-    const [first, second] = await Promise.all([askSide(), askSide()]);
-    expect(second).toBe(first);
-    expect(fake.created).toHaveLength(1);
-  });
-
-  it("NEW_THREAD 总是新开，LATEST_THREAD 续用最近问过的", async () => {
-    const first = await askSide({ thread: NEW_THREAD });
-    const second = await askSide({ thread: NEW_THREAD });
+  it("NEW_THREAD 总是新开，指定会话则续用它", async () => {
+    const ask = () => askSide({ thread: NEW_THREAD });
+    const [first, second] = await Promise.all([ask(), ask()]);
     expect(second).not.toBe(first);
-    await askSide({ thread: first });
-    expect(await askSide()).toBe(first);
+    expect(await askSide({ thread: first })).toBe(first);
+    expect(fake.created).toHaveLength(2);
   });
 
   it("会话已关闭时新开，后续仍指向旧会话的提问接到同一个新会话", async () => {
@@ -354,6 +355,46 @@ describe("模型", () => {
     expect(await askSide({ thread: old })).toBe(old);
   });
 
+  it("替代会话的模型与用户重新选定的不同时，不用它", async () => {
+    const old = await askSide({ model: { provider: "codex", model: "gpt" } });
+    change(old, { currentModeId: "full-access" });
+    const substitute = await askSide({ thread: old });
+    expect(await askSide({ thread: old })).toBe(substitute);
+    change(old, { model: "gpt-large" });
+    expect(await askSide({ thread: old })).not.toBe(substitute);
+    expect(fake.created.at(-1)?.config.provider).toBe("codex/gpt-large");
+  });
+
+  it("读取历史期间替代会话换了模型，不发送", async () => {
+    const old = await askSide({ model: { provider: "codex", model: "gpt" } });
+    change(old, { currentModeId: "full-access" });
+    const substitute = await askSide({ thread: old });
+    const before = fake.sent.length;
+    fake.state.retirements = [{ seq: 1, retireFromSeq: 0 }];
+    fake.state.onHistory = () => change(substitute, { model: "gpt-large" });
+    await expect(askSide({ thread: old })).rejects.toThrow("just changed");
+    expect(fake.sent).toHaveLength(before);
+  });
+
+  it("用户给 provider 设的默认选项合并进来后，仍能续用", async () => {
+    const thread = await askSide();
+    const { options = {} } = fake.agents.get(thread) ?? {};
+    const extraArgs = { ...(options.extraArgs as object), verbose: null };
+    change(thread, { options: { ...options, extraArgs, disallowedTools: ["mcp__*", "Task"] } });
+    expect(await askSide({ thread })).toBe(thread);
+    change(thread, { options: { ...options, extraArgs: { ...extraArgs, tools: "default" } } });
+    expect(await askSide({ thread })).not.toBe(thread);
+  });
+
+  it("读取历史期间旁问失去只读配置，不发送", async () => {
+    const thread = await askSide({ model: { provider: "codex", model: "gpt" } });
+    const before = fake.sent.length;
+    fake.state.retirements = [{ seq: 1, retireFromSeq: 0 }];
+    fake.state.onHistory = () => change(thread, { options: {}, currentModeId: "full-access" });
+    await expect(askSide({ thread })).rejects.toThrow("just changed");
+    expect(fake.sent).toHaveLength(before);
+  });
+
   it.each([
     ["换走再换回来，沙箱配置已丢失", { options: {} }],
     ["改成了可写的模式", { currentModeId: "full-access" }],
@@ -445,11 +486,16 @@ describe("附件文件", () => {
     expect(await saved()).toBe(1);
   });
 
-  it("连接中断时问题可能已经收到，保留文件", async () => {
+  it("连接中断或结果未知时问题可能已经收到，保留文件", async () => {
     const thread = await askSide();
-    fake.state.sendError = new Error("DAEMON_CONNECTION_LOST");
+    fake.state.sendError = connectionLost();
     await expect(askSide({ thread, attachments: [pdf] })).rejects.toThrow("LOST");
     expect(await saved()).toBe(1);
+
+    fake.state.outcomeUnknown = true;
+    fake.state.createErrors.push("prompt failed");
+    await expect(askSide({ thread: NEW_THREAD, attachments: [pdf] })).rejects.toThrow("prompt failed");
+    expect(await saved()).toBe(2);
   });
 
   it("v0.1.0 的会话打不开存到本机的文件，明确拒绝", async () => {

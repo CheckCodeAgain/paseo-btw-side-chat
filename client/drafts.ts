@@ -85,6 +85,14 @@ export function moveDraft(from: string, to: string): boolean {
   return true;
 }
 
+/** 移动草稿；目标处已有内容时并到一起。只用于两份内容会发给同一个模型的情况。 */
+export async function mergeDraft(from: string, to: string): Promise<void> {
+  if (moveDraft(from, to)) return;
+  // 等正在读取的文件加入后再合并，否则它们会丢失。
+  await holders.get(from)?.reads;
+  restoreDraft(to, takeDraft(from));
+}
+
 /** 读取文件并加入草稿；读取期间草稿标记为 reading，不能发送。 */
 export function attachToDraft(
   key: string,

@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { LATEST_THREAD, NEW_THREAD, PINNED_KEY } from "../shared/btw";
-import { draftKey, getDraft, updateDraft } from "./drafts";
-import { currentThread, select, submitQuestion, switchModel } from "./threads";
+import { NEW_THREAD, PINNED_KEY } from "../shared/btw";
+import { attachToDraft, draftKey, getDraft, updateDraft } from "./drafts";
+import { isCreating, selectionOf, submitQuestion, switchModel } from "./threads";
 
 vi.mock("@getpaseo/plugin/client", () => ({ usePaseo: vi.fn() }));
 
@@ -12,43 +12,95 @@ beforeEach(() => {
 });
 
 describe("submitQuestion", () => {
-  /** 选中旧会话后新开一个，第一条还没建好就用 /btw 继续问。 */
-  function askTwice(first: Promise<{ threadId: string }>) {
-    select(agentId, { thread: NEW_THREAD });
-    const ask = vi.fn().mockReturnValueOnce(first).mockResolvedValue({ threadId: "side" });
-    const one = submitQuestion(ask, { agentId, thread: NEW_THREAD, question: "一" });
-    const two = submitQuestion(ask, { agentId, thread: currentThread(agentId), question: "二" });
-    return { ask, one, two };
-  }
+  const selected = () => selectionOf(agentId);
 
-  it("新会话还没建好时，追问接到它里面", async () => {
-    const { ask, one, two } = askTwice(Promise.resolve({ threadId: "side" }));
-    await Promise.all([one, two]);
-    expect(ask.mock.calls.map(([input]) => input.thread)).toEqual([NEW_THREAD, "side"]);
-    expect(currentThread(agentId)).toBe("side");
+  it("连续用 /btw 提问各开一个旁问，选中最后一个", async () => {
+    const ask = vi.fn(async ({ question }: { question: string }) => ({ threadId: question }));
+    await Promise.all(
+      ["一", "二"].map((question) => submitQuestion(ask, { agentId, thread: NEW_THREAD, question })),
+    );
+    expect(ask.mock.calls.map(([input]) => input)).toMatchObject([
+      { thread: NEW_THREAD, question: "一" },
+      { thread: NEW_THREAD, question: "二" },
+    ]);
+    expect(selected()).toEqual({ thread: "二" });
   });
 
-  it("新会话创建失败时，追问也不发，不落到旧会话", async () => {
-    const { ask, one, two } = askTwice(Promise.reject(new Error("额度不足")));
-    await Promise.all([expect(one).rejects.toThrow("额度"), expect(two).rejects.toThrow("额度")]);
-    expect(ask).toHaveBeenCalledTimes(1);
+  it("提交失败后停在原来的会话", async () => {
+    const ask = vi.fn().mockRejectedValue(new Error("额度不足"));
+    await expect(submitQuestion(ask, { agentId, thread: "side", question: "一" })).rejects.toThrow("额度");
+    expect(selected()).toEqual({ thread: "side" });
   });
 
-  it("没有选中会话时由服务端决定续用哪个", async () => {
+  it("新旁问里原有的未发送内容留在原处", async () => {
+    updateDraft(draftKey(agentId, NEW_THREAD), { text: "打算另外问的" });
     const ask = vi.fn().mockResolvedValue({ threadId: "side" });
-    await submitQuestion(ask, { agentId, thread: currentThread(agentId), question: "一" });
-    expect(ask.mock.calls[0]?.[0].thread).toBe(LATEST_THREAD);
+    await submitQuestion(ask, { agentId, thread: NEW_THREAD, question: "一" });
+    expect(getDraft(draftKey(agentId, NEW_THREAD)).text).toBe("打算另外问的");
+    expect(getDraft(draftKey(agentId, "side")).text).toBe("");
   });
 
-  it("提交期间输入的内容跟到新建的会话", async () => {
-    const asking = submitQuestion(vi.fn().mockResolvedValue({ threadId: "side" }), {
-      agentId,
-      thread: NEW_THREAD,
-      question: "一",
+  /** 手动决定结果的提交，模拟界面在提交期间的输入。 */
+  function submit(question: string) {
+    let finish = (_result: { threadId: string } | Error) => {};
+    const answer = new Promise<{ threadId: string }>((resolve, reject) => {
+      finish = (result) => (result instanceof Error ? reject(result) : resolve(result));
     });
-    updateDraft(draftKey(agentId, NEW_THREAD), { text: "接着问" });
-    await asking;
-    expect(getDraft(draftKey(agentId, "side")).text).toBe("接着问");
+    const done = submitQuestion(() => answer, { agentId, thread: NEW_THREAD, question });
+    return { done, finish, typeText: (text: string) => updateDraft(selected().draft ?? "", { text }) };
+  }
+  const textOf = (thread: string) => getDraft(draftKey(agentId, thread)).text;
+
+  it("提交期间输入的内容跟到新建的会话，失败则回到新旁问", async () => {
+    const sent = submit("一");
+    sent.typeText("接着问");
+    sent.finish({ threadId: "side" });
+    await sent.done;
+    expect(textOf("side")).toBe("接着问");
+
+    const failed = submit("二");
+    failed.typeText("再接着问");
+    failed.finish(new Error("额度不足"));
+    await expect(failed.done).rejects.toThrow("额度");
+    expect(textOf(NEW_THREAD)).toBe("再接着问");
+  });
+
+  it("新会话的标签先出现并已输入内容时，两份内容都保留", async () => {
+    const sent = submit("一");
+    sent.typeText("提交期间输入的");
+    updateDraft(draftKey(agentId, "side"), { text: "在标签里输入的" });
+    sent.finish({ threadId: "side" });
+    await sent.done;
+    expect(textOf("side")).toBe("提交期间输入的\n在标签里输入的");
+  });
+
+  it("创建失败时，等还在读取的附件并入新旁问后才解除限制", async () => {
+    updateDraft(draftKey(agentId, NEW_THREAD), { text: "原有的" });
+    const failed = submit("一");
+    let finishRead = (_data: string) => {};
+    const data = () => new Promise<string>((resolve) => (finishRead = resolve));
+    const file = { name: "a.pdf", mimeType: "", size: 2, data };
+    const attached = attachToDraft(selected().draft ?? "", [file]);
+    failed.finish(new Error("额度不足"));
+    await vi.waitFor(() => expect(selected()).toEqual({ thread: NEW_THREAD }));
+    expect(isCreating(agentId)).toBe(true);
+    finishRead("aGk=");
+    await Promise.all([attached, expect(failed.done).rejects.toThrow("额度")]);
+    expect(isCreating(agentId)).toBe(false);
+    const { text, attachments } = getDraft(draftKey(agentId, NEW_THREAD));
+    expect([text, attachments.map(({ name }) => name)]).toEqual(["原有的", ["a.pdf"]]);
+  });
+
+  it("前一条失败后恢复的内容，不会进入后一条 /btw 的会话", async () => {
+    const first = submit("一");
+    const second = submit("二");
+    first.finish(new Error("额度不足"));
+    await expect(first.done).rejects.toThrow("额度");
+    updateDraft(draftKey(agentId, NEW_THREAD), { text: "一" });
+    second.finish({ threadId: "side" });
+    await second.done;
+    expect(textOf("side")).toBe("");
+    expect(textOf(NEW_THREAD)).toBe("一");
   });
 });
 
@@ -70,7 +122,6 @@ describe("switchModel", () => {
   it("先固定再切换，期间的提问等切换完成", async () => {
     let finish = (_result: unknown) => {};
     const { calls, paseo } = fakeHandle(() => new Promise((resolve) => (finish = resolve)));
-    select(agentId, { thread: "side" });
     const switching = switchModel(paseo, "side", opus);
     const ask = vi.fn().mockResolvedValue({ threadId: "side" });
     const asking = submitQuestion(ask, { agentId, thread: "side", question: "问" });
