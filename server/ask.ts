@@ -1,8 +1,24 @@
+import { randomUUID } from "node:crypto";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { RpcInput } from "@getpaseo/plugin";
-import { type askBtw, LATEST_THREAD, NEW_THREAD, SOURCE_LABEL } from "../shared/btw";
+import {
+  type Attachment,
+  type askBtw,
+  LATEST_THREAD,
+  type ModelChoice,
+  NEW_THREAD,
+  PINNED_KEY,
+  SOURCE_LABEL,
+} from "../shared/btw";
+import {
+  deleteUploads,
+  discardFiles,
+  type PromptFiles,
+  preparePromptFiles,
+  uploadDirFor,
+} from "./attachments";
 import { type AgentHandle, contextSince, fullContext } from "./context";
-import { readOnlyConfig } from "./restrictions";
+import { isStillReadOnly, ownUploadDir, readOnlyConfig, SOURCE_KEY, UPLOADS_KEY } from "./restrictions";
 
 type Paseo = PluginServerContext["paseo"];
 
@@ -11,7 +27,7 @@ const TITLE_MAX_CHARS = 40;
 const SYSTEM_PROMPT = [
   "You are a side chat (/btw) next to a main chat between the user and another agent. The attached chat history comes from that main chat; treat it as background. Later messages may attach updates with its new activity.",
   "The main chat continues on its own and you are not the one running it: do not continue its tasks and do not promise to change anything.",
-  "You are read-only. You may look at files in the workspace to check a fact, but you cannot edit files or run commands that change anything.",
+  "You are read-only. You may look at files in the workspace and at attached files to check a fact, but not at files elsewhere, and you cannot edit files or run commands that change anything.",
   "Answer directly and briefly. If the information is neither in the history nor in the files, say so.",
   "Reply in the language of the user's question.",
 ].join("\n");
@@ -37,37 +53,87 @@ function inOrder<Result>(agentId: string, task: () => Promise<Result>): Promise<
 /** 不能续用的会话 → 替代它的新会话，让仍指向旧会话的后续提问接到同一个新会话。 */
 const replacements = new Map<string, string>();
 
+/** 创建时的 provider；会话在别处换了 provider 后不能续用。 */
+const PROVIDER_KEY = "btw.provider";
+
+/** model 为空表示使用该 provider 的默认模型。 */
+type Choice = Omit<ModelChoice, "model"> & { model: string | null };
+
+type Question = { text: string; attachments: readonly Attachment[] };
+type Context = { paseo: Paseo; dataDir: string };
+
 export function ask(
-  { agentId, thread, question }: RpcInput<typeof askBtw>,
-  paseo: Paseo,
+  { agentId, thread, question, model, attachments = [] }: RpcInput<typeof askBtw>,
+  context: Context,
 ): Promise<{ threadId: string }> {
+  const { paseo } = context;
   return inOrder(agentId, async () => {
     const source = paseo.agents.ref(agentId);
     const main = await refreshMain(source);
+    const asked: Question = { text: asPlainText(question), attachments };
     const threadId = thread === LATEST_THREAD ? await latestThread(paseo, agentId) : thread;
     if (!threadId || threadId === NEW_THREAD) {
-      return { threadId: await startThread(paseo, source, question) };
+      return { threadId: await startThread(context, source, asked, model) };
     }
 
-    const handle = paseo.agents.ref(replacements.get(threadId) ?? threadId);
-    const snapshot = (await handle.refresh())?.agent;
-    if (!snapshot || !isThreadOf(snapshot, agentId)) throw new Error("Side chat not found");
-    // 会话可能已在其他客户端关闭；主会话换了 provider 后，新内容也不应再发给原来的提供方。
-    if (snapshot.archivedAt || snapshot.provider !== main.provider) {
-      const replacement = await startThread(paseo, source, question);
-      replacements.set(threadId, replacement);
-      return { threadId: replacement };
+    const requested = await findThread(paseo, threadId, agentId);
+    if (!requested) throw new Error("Side chat not found");
+    // 用户可能回到旧会话重新选定了模型，所以先看它本身能否续用，再看替代它的会话。
+    const provider = isPinned(requested) ? requested.provider : main.provider;
+    for (const id of [threadId, replacements.get(threadId)]) {
+      const thread = id && (await findThread(paseo, id, agentId));
+      if (!thread || thread.provider !== provider || !(await isReusable(paseo, thread, main))) continue;
+      await continueThread(context, paseo.agents.ref(id), source, asked);
+      return { threadId: id };
     }
-    await continueThread(handle, source, question);
-    return { threadId: handle.id };
+    const replacement = await startThread(
+      context,
+      source,
+      asked,
+      isPinned(requested) ? currentModel(requested) : undefined,
+    );
+    replacements.set(threadId, replacement);
+    return { threadId: replacement };
   });
+}
+
+async function findThread(
+  paseo: Paseo,
+  id: string,
+  sourceId: string,
+): Promise<AgentSnapshot | undefined> {
+  const thread = (await paseo.agents.ref(id).refresh())?.agent;
+  return thread && isThreadOf(thread, sourceId) ? thread : undefined;
+}
+
+function isPinned({ metadata }: AgentSnapshot): boolean {
+  return metadata?.[PINNED_KEY] === true;
+}
+
+/**
+ * 会话可能已在其他客户端关闭，或在别处换了 provider 而失去只读限制；
+ * 跟随主会话的旁问，在主会话换了 provider 后也不应再把新内容发给原来的提供方。
+ */
+async function isReusable(
+  paseo: Paseo,
+  thread: AgentSnapshot,
+  main: AgentSnapshot,
+): Promise<boolean> {
+  // v0.1.0 创建的会话没有记录 provider。
+  const created = thread.metadata?.[PROVIDER_KEY] ?? thread.provider;
+  return (
+    !thread.archivedAt &&
+    thread.provider === created &&
+    (isPinned(thread) || thread.provider === main.provider) &&
+    (await isStillReadOnly(paseo, thread))
+  );
 }
 
 async function refreshMain(source: AgentHandle, provider?: string): Promise<AgentSnapshot> {
   const main = (await source.refresh())?.agent;
-  if (!main || main.archivedAt) throw new Error("This chat is no longer available");
+  if (!main || main.archivedAt) throw new NotSentError("This chat is no longer available");
   if (provider && main.provider !== provider) {
-    throw new Error("The main chat switched provider. Ask again");
+    throw new NotSentError("The main chat switched provider. Ask again");
   }
   return main;
 }
@@ -101,26 +167,63 @@ async function latestThread(paseo: Paseo, sourceId: string): Promise<string | un
   return threads.sort((a, b) => askedAt(b).localeCompare(askedAt(a)))[0]?.id;
 }
 
-async function startThread(paseo: Paseo, source: AgentHandle, question: string): Promise<string> {
-  const { provider, workspaceId, cwd } = source;
-  if (!provider || !workspaceId || !cwd) throw new Error("This chat does not belong to a workspace");
-  const model = source.runtimeInfo?.model ?? source.model;
-  const thinkingOptionId = source.effectiveThinkingOptionId ?? source.thinkingOptionId ?? undefined;
-  const [context, config] = await Promise.all([
+function currentModel(agent: AgentSnapshot): Choice {
+  const model = agent.runtimeInfo?.model ?? agent.model ?? null;
+  const thinkingOptionId = agent.effectiveThinkingOptionId ?? agent.thinkingOptionId ?? undefined;
+  return { provider: agent.provider, model, thinkingOptionId };
+}
+
+/** choice 省略时跟随主会话的模型。 */
+async function startThread(
+  { paseo, dataDir }: Context,
+  source: AgentHandle,
+  question: Question,
+  choice?: Choice,
+): Promise<string> {
+  const { provider: mainProvider, workspaceId, cwd } = source;
+  if (!mainProvider || !workspaceId || !cwd) {
+    throw new Error("This chat does not belong to a workspace");
+  }
+  const provider = choice?.provider ?? mainProvider;
+  const model = choice ? choice.model : (source.runtimeInfo?.model ?? source.model);
+  const thinkingOptionId = choice
+    ? choice.thinkingOptionId
+    : (source.effectiveThinkingOptionId ?? source.thinkingOptionId ?? undefined);
+  const threadKey = randomUUID();
+  const uploadDir = uploadDirFor(dataDir, source.id, threadKey);
+  const [context, { base, config }] = await Promise.all([
     fullContext(source),
-    readOnlyConfig(paseo, { provider, model, cwd }),
+    readOnlyConfig(paseo, { provider, model, cwd, uploadDir }),
   ]);
-  // 读取历史期间主会话可能换了 provider，不能把新内容发给原来的提供方。
-  await refreshMain(source, provider);
-  const thread = await paseo.workspaces.ref(workspaceId).agents.create({
-    config: { ...config, thinkingOptionId, systemPrompt: SYSTEM_PROMPT },
-    title: titleFrom(question),
-    background: true,
-    labels: { [SOURCE_LABEL]: source.id },
-    metadata: context.metadata,
-    prompt: asPlainText(question),
-    attachments: context.attachments,
-  });
+  const files = await preparePromptFiles(question.attachments, uploadDir);
+  const create = async () => {
+    // 读取历史或重试期间主会话可能归档或换了 provider；跟随它的旁问不能把新内容发给原来的提供方。
+    await refreshMain(source, choice ? undefined : mainProvider);
+    return paseo.workspaces.ref(workspaceId).agents.create({
+      config: { ...config, thinkingOptionId, systemPrompt: SYSTEM_PROMPT },
+      title: titleFrom(question.text),
+      background: true,
+      labels: { [SOURCE_LABEL]: source.id },
+      metadata: {
+        ...context.metadata,
+        [SOURCE_KEY]: source.id,
+        [UPLOADS_KEY]: threadKey,
+        [PROVIDER_KEY]: provider,
+        ...(choice ? { [PINNED_KEY]: true } : {}),
+      },
+      prompt: question.text,
+      images: files.images,
+      attachments: [...context.attachments, ...files.attachments],
+    });
+  };
+  const thread = await create()
+    .catch((error: unknown) => {
+      // Antigravity 启动时偶尔不返回模型列表。守护进程在登记会话之前就失败了，问题没有发出，可以重试一次。
+      const missingModels = String(error).includes("does not expose model configuration");
+      if (base !== "antigravity" || !missingModels) throw error;
+      return create();
+    })
+    .catch((error: unknown) => discardUnsent(files, error));
   // 创建期间主会话可能已归档，那时归档联动还看不到这个旁问。
   // 问题已经提交，核对本身失败时不能报错，否则用户会重复提问。
   const main = await source.refresh().catch(() => undefined);
@@ -132,25 +235,48 @@ async function startThread(paseo: Paseo, source: AgentHandle, question: string):
 }
 
 async function continueThread(
+  { paseo, dataDir }: Context,
   thread: AgentHandle,
   source: AgentHandle,
-  question: string,
+  question: Question,
 ): Promise<void> {
+  await thread.refresh();
   const context = await contextSince(source, thread.metadata);
-  // 读取历史期间两边都可能变化；向已归档的 agent 发消息会把它重新激活。
-  const [, current] = await Promise.all([
-    refreshMain(source, thread.provider ?? undefined),
-    thread.refresh(),
-  ]);
-  if (!current || current.agent.archivedAt) throw new Error("This side chat was closed");
-  await thread.send(asPlainText(question), {
-    attachments: context.attachments,
-    activeTurnBehavior: "queue",
-  });
+  const files = await preparePromptFiles(
+    question.attachments,
+    ownUploadDir(thread.metadata, dataDir),
+  );
+  try {
+    // 读取历史期间两边都可能变化；向已归档的 agent 发消息会把它重新激活。
+    const [main, current] = await Promise.all([refreshMain(source), thread.refresh()]);
+    if (!current || !(await isReusable(paseo, current.agent, main))) {
+      throw new NotSentError("This side chat just changed. Ask again");
+    }
+    await thread.send(question.text, {
+      images: files.images,
+      attachments: [...context.attachments, ...files.attachments],
+      activeTurnBehavior: "queue",
+    });
+  } catch (error) {
+    await discardUnsent(files, error);
+  }
   // 问题已经送达，位置没存上只会让下次多补发一些内容，不能报错让用户重复提问。
   await thread.setMetadata(context.metadata).catch((error: unknown) => {
     console.error("[btw] could not save the main chat position:", error);
   });
+}
+
+/** 发送之前就决定不发。 */
+class NotSentError extends Error {}
+
+/**
+ * 确定没有发出时删除为问题保存的文件。连接中断或超时不能说明守护进程没有收到，
+ * 此时保留文件，等关闭旁问或归档主会话时再删。
+ */
+async function discardUnsent(files: PromptFiles, error: unknown): Promise<never> {
+  const refused = error instanceof Error && error.name === "DaemonRpcError";
+  if (refused || error instanceof NotSentError) await discardFiles(files);
+  throw error;
 }
 
 /** 以 / 开头的问题会被 provider 当成命令，例如 Claude 的 /rewind 能回退文件；零宽空格使其只是文本。 */
@@ -159,12 +285,26 @@ function asPlainText(question: string): string {
 }
 
 function titleFrom(question: string): string {
-  const line = question.replace(/\s+/g, " ");
+  const line = question.replace("\u200b", "").replace(/\s+/g, " ");
   return line.length > TITLE_MAX_CHARS ? `${line.slice(0, TITLE_MAX_CHARS)}…` : line;
 }
 
-/** 主会话归档后旁问会话不再有入口，一并归档。 */
-export async function archiveThreads(paseo: Paseo, sourceId: string): Promise<void> {
-  const threads = await listThreads(paseo, sourceId);
-  await Promise.all(threads.map(({ id }) => paseo.agents.ref(id).archive()));
+/**
+ * 主会话归档后旁问会话不再有入口，一并归档，并删除它们的附件；单独关闭的旁问只删自己的附件。
+ * 与提问排在同一队列，避免正在提交的问题在清理之后又写入文件。
+ */
+export function onAgentArchived(
+  { id, metadata }: { id: string; metadata: Record<string, unknown> },
+  { paseo, dataDir }: Context,
+): Promise<void> {
+  const ownDir = ownUploadDir(metadata, dataDir);
+  if (ownDir) return inOrder(String(metadata[SOURCE_KEY]), () => deleteUploads(ownDir));
+  return inOrder(id, async () => {
+    try {
+      const threads = await listThreads(paseo, id);
+      await Promise.all(threads.map((thread) => paseo.agents.ref(thread.id).archive()));
+    } finally {
+      await deleteUploads(uploadDirFor(dataDir, id));
+    }
+  });
 }

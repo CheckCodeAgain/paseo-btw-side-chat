@@ -15,7 +15,7 @@ type Cursor = z.infer<typeof cursorSchema>;
 const CURSOR_KEY = "btw.cursor";
 
 export type MainChatContext = {
-  attachments: NonNullable<Parameters<AgentHandle["send"]>[1]>["attachments"];
+  attachments: NonNullable<NonNullable<Parameters<AgentHandle["send"]>[1]>["attachments"]>;
   metadata: Record<string, Cursor>;
 };
 

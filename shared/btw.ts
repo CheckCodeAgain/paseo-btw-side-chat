@@ -7,10 +7,40 @@ import { z } from "zod";
  */
 export const SOURCE_LABEL = "btw-side-chat.v1.source";
 
+/** 会话 metadata：用户为它选定了模型，不再跟随主会话切换 provider。 */
+export const PINNED_KEY = "btw.pinned";
+
 /** 新开一个旁问会话。 */
 export const NEW_THREAD = "new";
 /** 继续最近问过的旁问会话，没有则新开。 */
 export const LATEST_THREAD = "latest";
+
+/** 已逐个验证能限制为只读的 provider，也包括用户基于它们派生的实例。 */
+export const SUPPORTED_PROVIDERS = ["claude", "codex", "antigravity"] as const;
+
+export const modelChoiceSchema = z.object({
+  provider: z.string().min(1),
+  model: z.string().min(1),
+  thinkingOptionId: z.string().min(1).optional(),
+});
+export type ModelChoice = z.infer<typeof modelChoiceSchema>;
+
+export const MAX_ATTACHMENTS = 8;
+/** base64 后约 13.4 MB；Android 单次发送超过 16 MiB 会断开连接。 */
+export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+
+export const attachmentSchema = z.object({
+  name: z.string().min(1).max(255),
+  mimeType: z.string(),
+  /** 文件内容的 base64。 */
+  data: z.string().min(1),
+});
+export type Attachment = z.infer<typeof attachmentSchema>;
+
+export function attachmentBytes({ data }: Pick<Attachment, "data">): number {
+  const padding = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
+  return Math.floor((data.length * 3) / 4) - padding;
+}
 
 export const askBtw = defineRpc({
   name: "btw.ask",
@@ -24,6 +54,15 @@ export const askBtw = defineRpc({
       .string()
       .transform((text) => text.replace(/^(\s*\/btw(-new)?(?=\s|$))+/, "").trim())
       .pipe(z.string().min(1)),
+    /** 新开会话时使用的模型，省略则跟随主会话。已有会话的模型由客户端直接切换。 */
+    model: modelChoiceSchema.optional(),
+    attachments: z
+      .array(attachmentSchema)
+      .max(MAX_ATTACHMENTS)
+      .refine((list) => list.reduce((sum, item) => sum + attachmentBytes(item), 0) <= MAX_ATTACHMENT_BYTES, {
+        message: "Attachments are too large",
+      })
+      .optional(),
   }),
   output: z.object({ threadId: z.string() }),
 });

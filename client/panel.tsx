@@ -15,14 +15,24 @@ import {
   Text,
   View,
 } from "react-native";
-import { askBtw, NEW_THREAD } from "../shared/btw";
-import { AskBox } from "./ask-box";
-import { messages } from "./messages";
 import {
+  askBtw,
+  type Attachment,
+  type ModelChoice,
+  NEW_THREAD,
+} from "../shared/btw";
+import { AskBox } from "./ask-box";
+import { draftKey, moveDraft } from "./drafts";
+import { messages } from "./messages";
+import { findModel, ModelPicker, useProviderModels } from "./model-picker";
+import {
+  chooseModel,
   latestThreadId,
   select,
   submitQuestion,
+  switchModel,
   type Thread,
+  useModelChoice,
   useSelection,
   useThreads,
 } from "./threads";
@@ -69,22 +79,61 @@ function SideChat({ agentId, theme }: { agentId: string; theme: Theme }) {
   const ask = useRpc(askBtw);
   const root = useRef<View>(null);
   const keyboardInset = useKeyboardInset(root);
-  const source = useAgent(agentId, (agent) => ({ title: agent.title }));
+  const source = useAgent(agentId, (agent) => ({
+    title: agent.title,
+    cwd: agent.cwd,
+    provider: agent.provider,
+    model: agent.model,
+  }));
   const { threads, failed, reload } = useThreads(agentId);
   const selection = useSelection(agentId);
   const [sending, setSending] = useState(false);
+  const [switchingModel, setSwitchingModel] = useState(false);
 
   const showError = (error: unknown) =>
     toast.error(error instanceof Error ? error.message : String(error));
 
   const current = selection.thread ?? (threads ? (latestThreadId(threads) ?? NEW_THREAD) : null);
-  const running = threads?.find((thread) => thread.id === current)?.running ?? false;
+  const thread = threads?.find(({ id }) => id === current);
 
-  const onAsk = async (question: string) => {
-    if (!current) return false;
+  const { providers, ...catalog } = useProviderModels(source?.cwd);
+  const choice = useModelChoice(agentId);
+  const [choosingModel, setChoosingModel] = useState(false);
+  const model = thread ?? choice ?? source ?? undefined;
+  const modelLabel = findModel(providers, model)?.label ?? model?.model ?? t("model.title");
+
+  // 会话信息还没加载时，既不知道它用什么模型，也不能判断换模型该原地换还是新开。
+  const known = current === NEW_THREAD || thread !== undefined;
+  const locked = !known || sending || switchingModel || Boolean(selection.pending);
+
+  const onChooseModel = async (next: ModelChoice | undefined) => {
+    if (locked) return;
+    // 同一 provider 内原地切换并保留对话；其他 provider 读不到这段对话，只能新开会话。
+    if (thread && next?.provider === thread.provider) {
+      setSwitchingModel(true);
+      // 明确选中它，这期间的 /btw 才会等切换完成再发给它。
+      select(agentId, { thread: thread.id });
+      try {
+        const notice = await switchModel(paseo, thread.id, next);
+        if (notice) toast.show(notice);
+      } catch (error) {
+        showError(error);
+      } finally {
+        setSwitchingModel(false);
+      }
+      return;
+    }
+    const moved = !thread || moveDraft(draftKey(agentId, thread.id), draftKey(agentId, NEW_THREAD));
+    if (!moved) return toast.error(t("model.unsent"));
+    chooseModel(agentId, next);
+    if (thread) select(agentId, { thread: NEW_THREAD });
+  };
+
+  const onAsk = async (question: string, attachments: Attachment[] = []) => {
+    if (!current || locked) return false;
     setSending(true);
     try {
-      await submitQuestion(ask, { agentId, thread: current, question });
+      await submitQuestion(ask, { agentId, thread: current, question, attachments });
       return true;
     } catch (error) {
       showError(error);
@@ -102,6 +151,7 @@ function SideChat({ agentId, theme }: { agentId: string; theme: Theme }) {
 
   // Android 上 AgentChat 会自己让出键盘，只需移动输入框；iOS 则整体上移。
   const android = Platform.OS === "android";
+  const chatId = current === NEW_THREAD ? null : current;
   return (
     <View ref={root} style={[styles.root, android ? null : { paddingBottom: keyboardInset }]}>
       <ThreadTabs
@@ -114,7 +164,7 @@ function SideChat({ agentId, theme }: { agentId: string; theme: Theme }) {
       <Text numberOfLines={1} style={styles.source}>
         {t("source", { title: source?.title ?? t("untitled") })}
       </Text>
-      <View style={styles.body}>
+      <View style={[styles.body, android && !chatId ? { paddingBottom: keyboardInset } : null]}>
         {failed ? (
           <View style={styles.failed}>
             <Text style={styles.muted}>{t("loadFailed")}</Text>
@@ -130,21 +180,51 @@ function SideChat({ agentId, theme }: { agentId: string; theme: Theme }) {
         {current === NEW_THREAD && !selection.pending ? (
           <Empty theme={theme} onAsk={(question) => void onAsk(question)} />
         ) : null}
-        {current && current !== NEW_THREAD ? (
-          <AgentChat key={current} agentId={current} composer={false} />
-        ) : null}
+        {chatId ? <AgentChat key={chatId} agentId={chatId} composer={false} /> : null}
       </View>
       <View style={[styles.composer, android ? { bottom: keyboardInset } : null]}>
         <AskBox
           theme={theme}
-          running={running}
-          busy={sending || Boolean(selection.pending) || current === null}
+          draftKey={draftKey(agentId, current ?? "")}
+          editable={current !== null}
+          running={thread?.running ?? false}
+          busy={locked}
+          modelButton={
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`${t("model.title")}: ${modelLabel}`}
+              disabled={locked}
+              hitSlop={8}
+              onPress={() => setChoosingModel(true)}
+              style={styles.model}
+            >
+              <Text numberOfLines={1} style={styles.modelText}>
+                {modelLabel}
+              </Text>
+              <Icon name="ChevronDown" size={14} color={theme.colors.foregroundMuted} />
+            </Pressable>
+          }
           onAsk={onAsk}
           onStop={() => {
             if (current) paseo.agents.ref(current).cancel().catch(showError);
           }}
         />
       </View>
+      <ModelPicker
+        open={choosingModel}
+        theme={theme}
+        providers={providers}
+        loading={catalog.loading}
+        failed={catalog.failed}
+        current={model}
+        following={thread ? null : !choice}
+        threadProvider={thread?.provider}
+        onClose={() => setChoosingModel(false)}
+        onChoose={(next) => {
+          setChoosingModel(false);
+          void onChooseModel(next);
+        }}
+      />
     </View>
   );
 }
@@ -311,6 +391,8 @@ function createStyles(theme: Theme) {
       paddingTop: 8,
     },
     body: { flex: 1, minHeight: 0 },
+    model: { flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 1 },
+    modelText: { color: colors.foregroundMuted, fontSize: small, flexShrink: 1 },
     composer: { paddingHorizontal: 12, paddingBottom: 12, paddingTop: 4 },
     heading: { color: colors.foreground, fontSize: fontSize?.lg ?? 16, fontWeight: "600" },
     emptyBody: {

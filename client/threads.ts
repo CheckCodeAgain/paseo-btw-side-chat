@@ -1,11 +1,28 @@
 import { type PluginClientContext, usePaseo } from "@getpaseo/plugin/client";
 import { useEffect, useState, useSyncExternalStore } from "react";
-import { LATEST_THREAD, NEW_THREAD, SOURCE_LABEL } from "../shared/btw";
+import {
+  type Attachment,
+  LATEST_THREAD,
+  type ModelChoice,
+  NEW_THREAD,
+  PINNED_KEY,
+  SOURCE_LABEL,
+} from "../shared/btw";
+import { draftKey, moveDraft } from "./drafts";
 
 type Paseo = PluginClientContext["paseo"];
 type Agent = Awaited<ReturnType<Paseo["agents"]["list"]>>["entries"][number]["agent"];
 
-export type Thread = { id: string; title: string; running: boolean; createdAt: string; lastAskedAt: string };
+export type Thread = {
+  id: string;
+  title: string;
+  running: boolean;
+  createdAt: string;
+  lastAskedAt: string;
+  provider: string;
+  model: string | null;
+  thinkingOptionId: string | null;
+};
 
 function threadFilter(agentId: string) {
   return { labels: { [SOURCE_LABEL]: agentId }, includeBackground: true };
@@ -28,6 +45,9 @@ function toThread(agent: Agent): Thread {
     running: agent.status === "running" || agent.status === "initializing",
     createdAt: agent.createdAt,
     lastAskedAt: agent.lastUserMessageAt ?? agent.createdAt,
+    provider: agent.provider,
+    model: agent.model ?? agent.runtimeInfo?.model ?? null,
+    thinkingOptionId: agent.effectiveThinkingOptionId ?? agent.thinkingOptionId ?? null,
   };
 }
 
@@ -123,11 +143,32 @@ export type Selection = {
 
 const NO_SELECTION: Selection = {};
 const selections = new Map<string, Selection>();
+/** 新开旁问时使用的模型，按主会话记住；没有则跟随主会话。 */
+const modelChoices = new Map<string, ModelChoice>();
 const listeners = new Set<() => void>();
+
+function notify(): void {
+  for (const listener of listeners) listener();
+}
+
+function listen(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
 
 export function select(agentId: string, selection: Selection): void {
   selections.set(agentId, selection);
-  for (const listener of listeners) listener();
+  notify();
+}
+
+export function chooseModel(agentId: string, choice: ModelChoice | undefined): void {
+  if (choice) modelChoices.set(agentId, choice);
+  else modelChoices.delete(agentId);
+  notify();
+}
+
+export function useModelChoice(agentId: string): ModelChoice | undefined {
+  return useSyncExternalStore(listen, () => modelChoices.get(agentId));
 }
 
 /** 选中的会话已在别处关闭时清除选择，回到最近问过的会话。 */
@@ -140,39 +181,82 @@ function selectionOf(agentId: string | null): Selection {
 }
 
 export function useSelection(agentId: string | null): Selection {
-  return useSyncExternalStore(
-    (listener) => {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
-    () => selectionOf(agentId),
-  );
+  return useSyncExternalStore(listen, () => selectionOf(agentId));
 }
 
-type Ask = (input: { agentId: string; thread: string; question: string }) => Promise<{
-  threadId: string;
-}>;
+/** 每个旁问正在进行的模型切换；期间提交的问题要等它完成。 */
+const modelSwitches = new Map<string, Promise<unknown>>();
+
+/** 在同一 provider 内换模型，保留对话。返回 provider 关于何时生效的提示。 */
+export async function switchModel(
+  paseo: Paseo,
+  threadId: string,
+  { provider, model, thinkingOptionId }: ModelChoice,
+): Promise<string | undefined> {
+  const handle = paseo.agents.ref(threadId);
+  const switching = (async () => {
+    // 先固定再切换：无论后一步是否成功，之后的问题都只会发给面板上显示的这家 provider。
+    await handle.setMetadata({ [PINNED_KEY]: true });
+    // 没有思考档位的模型不传该字段：Antigravity 不接受清空。
+    return handle.applyConfig({ model, thinkingOptionId }, { expectedProvider: provider });
+  })();
+  modelSwitches.set(threadId, switching);
+  try {
+    return (await switching).notice?.message;
+  } finally {
+    if (modelSwitches.get(threadId) === switching) modelSwitches.delete(threadId);
+  }
+}
+
+type Question = {
+  agentId: string;
+  thread: string;
+  question: string;
+  attachments?: Attachment[];
+};
+type Ask = (input: Question & { model?: ModelChoice }) => Promise<{ threadId: string }>;
+
+/** 每个主会话最近一次提交，完成后得到它所在的旁问会话。 */
+const submissions = new Map<string, Promise<string>>();
 
 /** 提交问题并选中对应会话。提交期间用户切换了会话，则保留用户的选择。 */
 export async function submitQuestion(
   ask: Ask,
-  { agentId, thread, question }: { agentId: string; thread: string; question: string },
+  { agentId, thread, question, attachments }: Question,
 ): Promise<void> {
-  const selected = thread === LATEST_THREAD ? selectionOf(agentId).thread : thread;
+  const before = selectionOf(agentId);
+  let selected = thread === LATEST_THREAD ? before.thread : thread;
   const submitted: Selection = { thread: selected, pending: question };
+  // 前一条还没发完时，“继续”指的就是它所在的会话；它失败则这一条也不发，不能落到更早的会话里。
+  const previous = thread === LATEST_THREAD && before.pending ? submissions.get(agentId) : undefined;
+  const model = modelChoices.get(agentId);
+  const submission = (async () => {
+    if (previous) selected = await previous;
+    const target = previous && selected ? selected : thread;
+    await modelSwitches.get(target);
+    return (await ask({ agentId, thread: target, question, attachments, model })).threadId;
+  })();
+  submissions.set(agentId, submission);
   select(agentId, submitted);
   const settle = (threadId: string | undefined) => {
-    if (selectionOf(agentId) === submitted) select(agentId, { thread: threadId });
+    if (submissions.get(agentId) === submission) submissions.delete(agentId);
+    if (selectionOf(agentId) !== submitted) return;
+    // 提交期间又输入的内容跟到新建的会话里。
+    const { thread: from } = submitted;
+    if (from && threadId && from !== threadId) {
+      moveDraft(draftKey(agentId, from), draftKey(agentId, threadId));
+    }
+    select(agentId, { thread: threadId });
   };
   try {
-    settle((await ask({ agentId, thread, question })).threadId);
+    settle(await submission);
   } catch (error) {
     settle(selected);
     throw error;
   }
 }
 
-/** `/btw` 续聊的目标。草稿已提交但还没建好时用最近会话：服务端依次处理，届时它就是最近的。 */
+/** `/btw` 续聊的目标；草稿正在提交时由 submitQuestion 接到它建好的会话。 */
 export function currentThread(agentId: string): string {
   const { thread, pending } = selectionOf(agentId);
   if (!thread || (thread === NEW_THREAD && pending)) return LATEST_THREAD;

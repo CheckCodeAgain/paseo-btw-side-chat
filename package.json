@@ -1,7 +1,7 @@
 {
   "name": "paseo-btw-side-chat",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "files": [
     "paseo-plugin.json",
     "OVERVIEW.md",
@@ -16,9 +16,13 @@
     "assets/"
   ],
   "scripts": {
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run client server shared",
+    "test:e2e": "node scripts/e2e.mjs",
+    "test:android": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/android.mjs"
   },
   "devDependencies": {
+    "@getpaseo/client": "^0.23.0",
     "@getpaseo/plugin": "0.23.0",
     "@tanstack/react-query": "^5.90.11",
     "@types/node": "^20.9.0",
@@ -26,10 +30,11 @@
     "react": "19.1.0",
     "react-native": "0.81.5",
     "typescript": "^5.9.3",
+    "vitest": "^4.1.12",
     "zod": "^4.4.3"
   },
   "license": "MIT",
-  "description": "Ask side questions with /btw in a panel next to the chat: follow up, keep several side chats, and never interrupt the agent or touch its history.",
+  "description": "Ask side questions with /btw in a panel next to the chat: follow up, attach images and files, switch models, and never interrupt the agent or touch its history.",
   "keywords": [
     "paseo",
     "paseo-plugin",
